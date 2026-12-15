@@ -1,0 +1,72 @@
+#### Headless CPU-only demo image for the ROSflight ROS 2 stack (software-in-the-loop sim).
+####
+#### The upstream docker/Dockerfile (osrf/ros:lyrical-desktop dev container that mounts a
+#### workspace and builds nothing) is kept untouched. This image builds rosflight_msgs,
+#### rosflight_compat, rosflight_io and rosflight_sim on ROS 2 Jazzy (ros-base, no RViz),
+#### fetching the rosflight_firmware submodule (and its Eigen submodule) at the commit pinned
+#### by this repository, and runs a closed-loop SIL flight test:
+####   standalone multirotor sim (firmware SIL board + sensors + dynamics + forces/moments)
+####   + rosflight_io over UDP + simulated RC; the demo loads the firmware parameters,
+####   calibrates the IMU, arms through the RC switch, hands control to offboard /command
+####   (roll/pitch/yaw-rate/throttle mode) and checks that the vehicle takes off and stays level.
+####
+#### Build (from the repository root; compilation limited to 3 parallel jobs):
+####   docker build -f docker/Dockerfile.demo -t osrr/rosflight__rosflight:demo .
+####
+#### Run (~1 min; prints "[demo] RESULT: PASS|FAIL", exit code 0|1):
+####   docker run --rm --name osrr_rosflight --cpus=3 -e ROS_DOMAIN_ID=86 \
+####     -e NVIDIA_VISIBLE_DEVICES=void osrr/rosflight__rosflight:demo
+#### Options (environment variables, see docker/demo/run_demo.bash):
+####   -e DEMO_THROTTLE=0.5  -e DEMO_CLIMB_SECONDS=3  -e DEMO_TIMEOUT=180
+####   -e DEMO_OUTPUT_DIR=/path  (CSV of the truth trajectory; default: a tempfile directory)
+####
+#### Interactive shell:
+####   docker run --rm -it --name osrr_rosflight_sh -e ROS_DOMAIN_ID=86 \
+####     osrr/rosflight__rosflight:demo bash
+ARG ROS_DISTRO=jazzy
+FROM ros:${ROS_DISTRO}-ros-base
+
+SHELL ["/bin/bash", "-c"]
+ENV DEBIAN_FRONTEND=noninteractive \
+    MAKEFLAGS=-j3
+
+# rosflight_firmware submodule commit pinned by this repository (git ls-tree HEAD rosflight_firmware)
+ARG FIRMWARE_COMMIT=089cc40173aff2e06f2f70088ffc745a89185b57
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends git ca-certificates python3-pygame \
+    && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /rosflight_ws/src/rosflight_ros_pkgs
+COPY . .
+
+# Fetch the firmware submodule (not included in a plain checkout) at the pinned commit.
+RUN rm -rf rosflight_firmware \
+    && git init -q rosflight_firmware \
+    && cd rosflight_firmware \
+    && git remote add origin https://github.com/rosflight/rosflight_firmware.git \
+    && git fetch -q --depth 1 origin "${FIRMWARE_COMMIT}" \
+    && git checkout -q FETCH_HEAD \
+    && (git submodule update --init --depth 1 --recursive \
+        || git submodule update --init --recursive)
+
+# Dependencies (RViz / rqt / GCS packages are not built in this headless image).
+RUN apt-get update \
+    && rosdep update --rosdistro "${ROS_DISTRO}" \
+    && rosdep install --from-paths rosflight_msgs rosflight_compat rosflight_io rosflight_sim \
+       --ignore-src -y --rosdistro "${ROS_DISTRO}" \
+    && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /rosflight_ws
+RUN source "/opt/ros/${ROS_DISTRO}/setup.bash" \
+    && colcon build --parallel-workers 3 --event-handlers console_direct- \
+       --cmake-args -DCMAKE_BUILD_TYPE=Release \
+       --packages-up-to rosflight_sim rosflight_io \
+    && rm -rf build log
+
+COPY docker/demo /opt/rosflight_demo
+RUN chmod +x /opt/rosflight_demo/run_demo.bash \
+    && useradd -m -s /bin/bash demo
+
+USER demo
+CMD ["/opt/rosflight_demo/run_demo.bash"]
